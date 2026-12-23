@@ -1,4 +1,4 @@
-/* 洗浄タスク管理アプリ  v2.0.2
+/* 洗浄タスク管理アプリ  v2.0.3
  * - 分娩舎（列ごと）・離乳舎（部屋ごと）・離乳舎の通路・肥育舎（部屋ごと）の洗浄／消毒を
  *   「だれが・どこを・どこまで・何分かけて」で記録する
  * - スマホ1台でも動く（記録はまず端末内に保存。畜舎の中で電波が無くても記録できる）
@@ -13,7 +13,7 @@
 (() => {
 'use strict';
 
-const APP_VERSION = '2.0.2';
+const APP_VERSION = '2.0.3';
 const C = window.WSCore;
 const { BARNS, WASHING, STATUS_SHORT, TSURO_ROOM, fingerprint, validateEvents, validateShared, emptyShared, cautionsOf, mergeEvents, orderEvents,
   voidedSet, unitKey, latestByUnit, recordsOfUnit, buildCsv, apiArg, b64url, unb64url, barnOf, statusOf, dateOK, unitLabel, placeLabel, statusText } = C;
@@ -55,8 +55,14 @@ const state = {
 };
 state.cfg.dropbox = Object.assign({}, DBX_DEFAULT, state.cfg.dropbox || {});
 // 起動時の読み込み（壊れていても落ちないように検証つき。不正な記録だけ隔離して残りを使う）
+let eventsDamaged = false;      // 端末に保存した記録を読めなかった（一部でも）
 {
+  const text = (() => { try { return localStorage.getItem(LS.events); } catch (e) { return null; } })();
   const raw = load(LS.events, []);
+  if (text === null ? Object.keys(state.revs).length > 0 : !Array.isArray(load(LS.events, null))) {
+    eventsDamaged = true;
+    if (text) { try { writeLS(LS.quarantine, load(LS.quarantine, []).concat([{ at: Date.now(), why: '記録の全体を読めない', text }]).slice(-200)); } catch (e2) { } }
+  }
   try { state.events = validateEvents(raw); }
   catch (e) {
     console.warn('記録の一部を読めませんでした。不正な記録だけ隔離します', e);
@@ -66,9 +72,12 @@ state.cfg.dropbox = Object.assign({}, DBX_DEFAULT, state.cfg.dropbox || {});
       catch (err) { bad.push({ at: Date.now(), why: err.message, item: x }); }
     }
     state.events = good;
+    if (bad.length) eventsDamaged = true;
     if (bad.length) { try { writeLS(LS.quarantine, load(LS.quarantine, []).concat(bad).slice(-200)); } catch (e2) { } }
   }
 }
+// 壊れた記録のまま送ると、Dropbox にあるこの端末の記録を少ない内容で上書きしてしまう。全部読み直すまで送らない（読み直しは次の同期。通信できるまで覚えておく）
+if (eventsDamaged) { state.revs = {}; state.cfg.reread = true; save(LS.revs, state.revs); save(LS.cfg, state.cfg); }
 try { state.shared = validateShared(load(LS.shared, {})); } catch (e) { state.shared = emptyShared(); }
 
 const persistMeta = () => { save(LS.cfg, state.cfg); save(LS.revs, state.revs); save(LS.sent, state.sent); try { syncAddressBar(); } catch (e) { } };
@@ -165,15 +174,15 @@ let D = null;          // 入力中の下書き
 function startEntry(barnKey) {
   const b = barnOf(barnKey); if (!b) return;
   const names = namesOf(barnKey);
-  D = { barn: barnKey, date: today(), room: '', cols: [], rooms: [], status: b.statuses.length === 1 ? b.statuses[0].key : '', pct: 0, nameIdx: -1, other: '', h: 0, m: 0, memo: '', editRef: null, err: '', errSec: '' };
-  if (state.cfg.lastName) { const i = names.indexOf(state.cfg.lastName); if (i >= 0) D.nameIdx = i; else if (state.cfg.lastNameOther || !names.length) { D.nameIdx = names.length; D.other = state.cfg.lastName; } }
+  D = { barn: barnKey, date: today(), room: '', cols: [], rooms: [], status: b.statuses.length === 1 ? b.statuses[0].key : '', pct: 0, name: '', nameOther: false, other: '', h: 0, m: 0, memo: '', editRef: null, err: '', errSec: '' };
+  if (state.cfg.lastName) { if (names.includes(state.cfg.lastName)) D.name = state.cfg.lastName; else if (state.cfg.lastNameOther || !names.length) { D.nameOther = true; D.other = state.cfg.lastName; } }
   state.tab = 'form'; render(); window.scrollTo(0, 0);
 }
 function editRecord(id) {
   const r = state.events.find((x) => x.id === id && x.type === 'rec'); if (!r || derived().voided.has(id)) return;
-  const b = barnOf(r.barn); const names = namesOf(r.barn); const i = names.indexOf(r.name);
+  const b = barnOf(r.barn); const listed = namesOf(r.barn).includes(r.name);
   D = { barn: r.barn, date: r.date, room: b.cols ? r.units[0].room : '', cols: b.cols ? r.units.map((u) => u.col) : [], rooms: (b.rooms && !b.cols) ? r.units.map((u) => u.room) : [],
-    status: r.status, pct: r.status === 'washing' ? r.pct : 0, nameIdx: i >= 0 ? i : names.length, other: i >= 0 ? '' : r.name, h: Math.floor(r.minutes / 60), m: r.minutes % 60, memo: r.memo || '', editRef: id, err: '', errSec: '' };
+    status: r.status, pct: r.status === 'washing' ? r.pct : 0, name: listed ? r.name : '', nameOther: !listed, other: listed ? '' : r.name, h: Math.floor(r.minutes / 60), m: r.minutes % 60, memo: r.memo || '', editRef: id, err: '', errSec: '' };
   state.tab = 'form'; render(); window.scrollTo(0, 0);
 }
 function leaveForm() { const back = D && D.editRef ? 'log' : 'home'; D = null; state.tab = back; render(); window.scrollTo(0, 0); }
@@ -185,7 +194,8 @@ function draftUnits() {
   if (b.cols) return D.room ? b.cols.filter((c) => D.cols.includes(c)).map((c) => ({ room: D.room, col: c })) : [];
   return b.rooms.filter((r) => D.rooms.includes(r)).map((r) => ({ room: r, col: '' }));
 }
-function draftName() { const names = namesOf(D.barn); return D.nameIdx < 0 ? '' : D.nameIdx < names.length ? names[D.nameIdx] : String(D.other || '').trim(); }
+/** えらんだ名前。番号ではなく名前で持つ（入力中に名前の一覧が変わっても、別の人にならないように） */
+function draftName() { return D.nameOther ? String(D.other || '').trim() : D.name; }
 function placeHtml(b) {
   if (!b.rooms) return `<div class="picked" style="margin-top:0;font-size:17px;">${b.label}（${b.sub}）</div>`;
   const roomBtns = (sel) => `<div class="grid g${b.perRow}">${b.rooms.map((r) => `<button class="pick ${sel(r) ? 'sel' : ''}" data-act="room" data-v="${r}">${r}${b.suffix ? `<small>${b.suffix}</small>` : ''}</button>`).join('')}</div>`;
@@ -220,9 +230,9 @@ function formHtml() {
   </div>
   <div class="card${e('name')}" id="sec-name">
     <h2>${n()}名前</h2>
-    <div class="wrapbtns">${names.map((nm, i) => `<button class="pick ${D.nameIdx === i ? 'sel' : ''}" data-act="name" data-v="${i}">${esc(nm)}</button>`).join('')}
-      <button class="pick ${D.nameIdx === names.length ? 'sel' : ''}" data-act="name" data-v="${names.length}">その他</button></div>
-    ${D.nameIdx === names.length ? `<input type="text" class="inp" id="other-name" data-f="other" style="margin-top:10px;" maxlength="20" placeholder="名前を入力" value="${esc(D.other)}">` : ''}
+    <div class="wrapbtns">${(D.name && !names.includes(D.name) ? names.concat(D.name) : names).map((nm) => `<button class="pick ${!D.nameOther && D.name === nm ? 'sel' : ''}" data-act="name" data-v="${esc(nm)}">${esc(nm)}</button>`).join('')}
+      <button class="pick ${D.nameOther ? 'sel' : ''}" data-act="name" data-other="1">その他</button></div>
+    ${D.nameOther ? `<input type="text" class="inp" id="other-name" data-f="other" style="margin-top:10px;" maxlength="20" placeholder="名前を入力" value="${esc(D.other)}">` : ''}
   </div>
   <div class="card${e('time')}" id="sec-time">
     <h2>${n()}かかった時間<span class="opt">おおよそでOK</span></h2>
@@ -249,7 +259,7 @@ function validateDraft() {
   if (b.rooms && !b.cols && !D.rooms.length) return ['place', '部屋をえらんでください'];
   if (!D.status) return ['status', 'どこまで終わったかをえらんでください'];
   if (D.status === 'washing' && !WASHING.pcts.includes(D.pct)) return ['status', '洗浄途中のときは 25%・50%・75% のどれかをえらんでください'];
-  if (!draftName()) return ['name', D.nameIdx < 0 ? '名前をえらんでください' : '名前を入力してください'];
+  if (!draftName()) return ['name', D.nameOther ? '名前を入力してください' : '名前をえらんでください'];
   if (D.h * 60 + D.m <= 0) return ['time', 'かかった時間（休憩を除く）を入れてください'];
   return null;
 }
@@ -259,6 +269,8 @@ function saveEntry() {
   const name = draftName(); const names = namesOf(D.barn);
   const rec = { type: 'rec', date: D.date, barn: D.barn, units: draftUnits(), status: D.status, pct: D.status === 'washing' ? D.pct : 100, name, minutes: D.h * 60 + D.m, memo: String(D.memo || '').trim() };
   const wasEdit = !!D.editRef; const barnKey = D.barn; let saved;
+  // 直した記録は、元の記録の入力時刻を引き継ぐ（あとからした作業より新しい扱いになって、進捗が前の状態に戻らないように）
+  const orig = wasEdit && state.events.find((x) => x.id === D.editRef); if (orig) rec.ts = orig.ts;
   try { saved = addEvents(wasEdit ? [rec, { type: 'void', ref: D.editRef, name }] : [rec])[0]; }      // 直す＝新しい記録＋古い記録の取消
   catch (e) { console.error(e); toast(SAVE_FAIL_MSG + '（' + e.message + '）', 6000); return; }
   state.cfg.lastName = name; state.cfg.lastNameOther = !names.includes(name); persistMeta();
@@ -440,7 +452,7 @@ const ACT = {
   allcols: () => { const b = barnOf(D.barn); D.cols = D.cols.length === b.cols.length ? [] : b.cols.slice(); clearErr(); rerenderKeep(); },
   status: (d) => { if (D.status !== d.v) D.pct = 0; D.status = d.v; clearErr(); rerenderKeep(); },
   pct: (d) => { D.pct = +d.v; clearErr(); rerenderKeep(); },
-  name: (d) => { D.nameIdx = +d.v; clearErr(); rerenderKeep(); if (D.nameIdx === namesOf(D.barn).length) { const el = $('#other-name'); if (el) el.focus(); } },
+  name: (d) => { D.nameOther = !!d.other; D.name = d.other ? '' : d.v; clearErr(); rerenderKeep(); if (D.nameOther) { const el = $('#other-name'); if (el) el.focus(); } },
   edit: (d) => editRecord(d.id),
   void: (d) => voidRecord(d.id),
   more: () => { state.logLimit += 200; rerenderKeep(); },
@@ -633,7 +645,9 @@ async function syncNow(manual, quiet) {
     const myPath = `${base}${DIR}/${deviceId}.json`;
     const remoteMine = files.find((f) => f.path_lower === myPath.toLowerCase());
     const own = ownEvents();
-    if (own.length && (eventsPending() || !remoteMine)) {
+    // 端末の記録が壊れていたときは、Dropbox にある自分の記録を読み直せるまで上書きしない
+    if (state.cfg.reread && (!remoteMine || state.revs[remoteMine.path_lower] === remoteMine.rev)) state.cfg.reread = false;
+    if (!state.cfg.reread && own.length && (eventsPending() || !remoteMine)) {
       const text = JSON.stringify(own);
       const up = await net.upload(myPath, text);
       state.revs[myPath.toLowerCase()] = up.rev; state.sent = { fp: fingerprint(text), ids: own.map((e) => e.id), base };
