@@ -1,4 +1,4 @@
-/* 洗浄タスク管理アプリ  v2.0.3
+/* 洗浄タスク管理アプリ  v2.0.4
  * - 分娩舎（列ごと）・離乳舎（部屋ごと）・離乳舎の通路・肥育舎（部屋ごと）の洗浄／消毒を
  *   「だれが・どこを・どこまで・何分かけて」で記録する
  * - スマホ1台でも動く（記録はまず端末内に保存。畜舎の中で電波が無くても記録できる）
@@ -13,7 +13,7 @@
 (() => {
 'use strict';
 
-const APP_VERSION = '2.0.3';
+const APP_VERSION = '2.0.4';
 const C = window.WSCore;
 const { BARNS, WASHING, STATUS_SHORT, TSURO_ROOM, fingerprint, validateEvents, validateShared, emptyShared, cautionsOf, mergeEvents, orderEvents,
   voidedSet, unitKey, latestByUnit, recordsOfUnit, buildCsv, apiArg, b64url, unb64url, barnOf, statusOf, dateOK, unitLabel, placeLabel, statusText } = C;
@@ -625,7 +625,7 @@ async function syncNow(manual, quiet) {
   if (!connected() || state.sync.busy) return false;
   if (navigator.onLine === false) { setSync('off'); return false; }
   state.sync.busy = true; setSync('busy');
-  const errors = []; let got = 0, sharedChanged = false;
+  const errors = []; let got = 0, sharedChanged = false, sentNow = false;
   try {
     const base = basePath();
     reloadEventsFromStorage();
@@ -650,7 +650,7 @@ async function syncNow(manual, quiet) {
     if (!state.cfg.reread && own.length && (eventsPending() || !remoteMine)) {
       const text = JSON.stringify(own);
       const up = await net.upload(myPath, text);
-      state.revs[myPath.toLowerCase()] = up.rev; state.sent = { fp: fingerprint(text), ids: own.map((e) => e.id), base };
+      state.revs[myPath.toLowerCase()] = up.rev; state.sent = { fp: fingerprint(text), ids: own.map((e) => e.id), base }; sentNow = true;
     }
     // 3) 共有設定（名前の選択肢・注意ポイント）。読むだけ。更新はパソコンのツールから
     const sharedPath = (base + SHARED_FILE).toLowerCase();
@@ -670,7 +670,7 @@ async function syncNow(manual, quiet) {
     else if (eventsPending()) { setSync('pending'); scheduleSync(); }
     else setSync('ok');
     if (manual && !quiet) toast(errors.length ? '一部のファイルを取り込めませんでした：' + errors[0] : (got ? `他の端末の記録 ${got}件 を取り込みました` : (state.sync.status === 'pending' ? '送信待ちがあります。もう一度同期します' : '最新の状態です')), errors.length ? 6000 : 2400);
-    if (got || sharedChanged) refreshView();        // 変化があったときだけ描き直す（入力中は邪魔しない）
+    if (got || sharedChanged || sentNow) refreshView();        // 変化があったとき・送り終えて「未送信」の札を外すときだけ描き直す（入力中は邪魔しない）
     return errors.length === 0 && state.sync.status === 'ok';
   } catch (e) {
     console.warn('同期できませんでした', e);
@@ -684,6 +684,12 @@ function startPolling() {
   if (!connected()) return;
   pollTimer = setInterval(() => { if (document.visibilityState === 'visible') syncNow(false); }, Math.max(10, state.cfg.pollSec) * 1000);
 }
+/** 開いたまま日付が変わったら、今日の日付で描き直す（入力中なら終わってから） */
+let shownDay = today();
+function checkDay() { if (document.visibilityState === 'visible' && today() !== shownDay) { shownDay = today(); refreshView(); } }
+document.addEventListener('visibilitychange', checkDay);
+window.addEventListener('focus', checkDay);
+setInterval(checkDay, 60 * 1000);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { syncNow(false); if (navigator.serviceWorker) navigator.serviceWorker.getRegistration().then((r) => r && r.update()).catch(() => { }); } });
 window.addEventListener('online', () => syncNow(false));
 window.addEventListener('offline', () => { if (connected()) setSync('off'); });
